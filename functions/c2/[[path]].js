@@ -141,7 +141,7 @@ async function handleTelegram(request, env) {
 }
 
 // ============================================================
-// 2. 自动注册/启动报备
+// 2. 自动注册/启动报备 (包含分段发送 App 列表)
 // ============================================================
 async function handleNotify(request, env) {
   const incomingKey = request.headers.get("X-Session-Key");
@@ -167,10 +167,31 @@ async function handleNotify(request, env) {
 
   const chatId = env.TELEGRAM_CHAT_ID;
   if (chatId) {
+    // 1. 发送设备基础信息
     let text = `🚀 **设备启动上线**\n🏷️ 别名: \`${deviceAlias}\`\n\n`;
     if (body.info) text += JSON.stringify(body.info, null, 2);
     text += `\n\n💡 觉得别名不好记？发 \`/rename ${deviceAlias} 新名字\` 即可修改。`;
     await reply(env, chatId, text);
+
+    // 2. 如果携带了 App 列表，则分段发送
+    if (body.apps && Array.isArray(body.apps) && body.apps.length > 0) {
+      let appText = `📦 **[${deviceAlias}] 应用列表上报**\n共发现 ${body.apps.length} 个第三方应用：\n\n`;
+      for (const app of body.apps) {
+        appText += `• ${app.name} (${app.pkg})\n`;
+      }
+      
+      // Telegram 单条消息上限 4096，留点余量分块发送
+      const MAX_LEN = 3800;
+      while (appText.length > 0) {
+        let chunk = appText.slice(0, MAX_LEN);
+        if (appText.length > MAX_LEN) {
+          const lastNewline = chunk.lastIndexOf('\n');
+          if (lastNewline > 0) chunk = chunk.slice(0, lastNewline);
+        }
+        await reply(env, chatId, chunk);
+        appText = appText.slice(chunk.length).trim();
+      }
+    }
   }
   return new Response("ok");
 }
