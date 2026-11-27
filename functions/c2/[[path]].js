@@ -29,7 +29,7 @@ async function saveRegistry(env, registry) {
 }
 
 // ============================================================
-// 1. Telegram 处理 (多设备极简指令)
+// 1. Telegram  (多设备极简指令)
 // ============================================================
 async function handleTelegram(request, env) {
   const incomingSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
