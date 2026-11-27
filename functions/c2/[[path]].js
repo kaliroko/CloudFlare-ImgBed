@@ -29,7 +29,7 @@ async function saveRegistry(env, registry) {
 }
 
 // ============================================================
-// 1. Telegram  (多设备极简指令)
+// 1. Telegram 处理 (多设备极简指令)
 // ============================================================
 async function handleTelegram(request, env) {
   const incomingSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
@@ -180,7 +180,7 @@ async function handleNotify(request, env) {
 }
 
 // ============================================================
-// 3. 长轮询拉取队列 (Hold 20秒)
+// 3. 队列拉取 (直接返回，解决并发卡死)
 // ============================================================
 async function handlePending(request, env) {
   const incomingKey = request.headers.get("X-Session-Key");
@@ -188,28 +188,14 @@ async function handlePending(request, env) {
   if (!env.C2_KV) return new Response("kv not bound", { status: 500 });
 
   const key = `pending:${incomingKey}`;
-  const startTime = Date.now();
-  const TIMEOUT_MS = 20000; // 挂起最长等待 20 秒
-
-  // 循环检查 KV，直到有数据或超时
-  while (Date.now() - startTime < TIMEOUT_MS) {
-    const data = await env.C2_KV.get(key, "json");
-    if (Array.isArray(data) && data.length > 0) {
-      await env.C2_KV.delete(key); // 取走即删
-      return new Response(JSON.stringify(data), { 
-        status: 200, 
-        headers: { "content-type": "application/json" } 
-      });
-    }
-    // 每 500 毫秒查一次 KV，减轻 CF 读写压力
-    await new Promise(resolve => setTimeout(resolve, 500));
+  const data = await env.C2_KV.get(key, "json");
+  
+  if (!Array.isArray(data) || data.length === 0) {
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
   }
   
-  // 20秒内没等到指令，返回空数组，让客户端立刻发起下一次请求
-  return new Response("[]", { 
-    status: 200, 
-    headers: { "content-type": "application/json" } 
-  });
+  await env.C2_KV.delete(key);
+  return new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
 }
 
 // ============================================================
