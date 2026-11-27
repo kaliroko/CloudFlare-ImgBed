@@ -71,16 +71,10 @@ async function handleTelegram(request, env) {
   // 改名指令
   if (text.startsWith("/rename ")) {
     const args = text.split(" ");
-    if (args.length < 3) {
-      await reply(env, chatId, "格式：`/rename 旧别名 新别名`");
-      return new Response("ok");
-    }
+    if (args.length < 3) return await reply(env, chatId, "格式：`/rename 旧别名 新别名`");
     const oldAlias = args[1].replace("/", "");
     const newAlias = args[2].replace("/", "");
-    if (!registry[oldAlias]) {
-      await reply(env, chatId, `找不到设备：${oldAlias}`);
-      return new Response("ok");
-    }
+    if (!registry[oldAlias]) return await reply(env, chatId, `找不到设备：${oldAlias}`);
     registry[newAlias] = registry[oldAlias];
     delete registry[oldAlias];
     await saveRegistry(env, registry);
@@ -92,10 +86,7 @@ async function handleTelegram(request, env) {
   const alias = cmd;
   const action = parts[1] ? parts[1].toLowerCase() : "";
   
-  if (!registry[alias]) {
-    await reply(env, chatId, `未找到设备：\`${alias}\`\n发送 /devices 查看列表。`);
-    return new Response("ok");
-  }
+  if (!registry[alias]) return await reply(env, chatId, `未找到设备：\`${alias}\`\n发送 /devices 查看列表。`);
 
   let jsonString = "";
   if (action === "sys") {
@@ -109,28 +100,23 @@ async function handleTelegram(request, env) {
     jsonString = JSON.stringify({ module: "fs", method: "ls", args: { path: path || "." } });
   } else if (action === "cd") {
     const path = parts.slice(2).join(" ");
-    if (!path) {
-      await reply(env, chatId, `用法：\`/${alias} cd /路径\``);
-      return new Response("ok");
-    }
+    if (!path) return await reply(env, chatId, `用法：\`/${alias} cd /路径\``);
     jsonString = JSON.stringify({ module: "fs", method: "cd", args: { path } });
   } else if (action === "send") {
     jsonString = text.substring(text.indexOf("send") + 4).trim();
   } else {
-    await reply(env, chatId, `未知指令：${action}`);
-    return new Response("ok");
+    return await reply(env, chatId, `未知指令：${action}`);
   }
 
   let instruction;
-  try { instruction = JSON.parse(jsonString); } catch (e) {
-    await reply(env, chatId, `JSON 解析失败：${e.message}`);
-    return new Response("ok");
-  }
+  try { instruction = JSON.parse(jsonString); } catch (e) { return await reply(env, chatId, `JSON 解析失败：${e.message}`); }
 
   if (!instruction.id) instruction.id = `tg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   
   const sessionKey = registry[alias];
   const pendingKey = `pending:${sessionKey}`;
+  
+  // 写入 KV 队列
   const existing = (await env.C2_KV.get(pendingKey, "json")) || [];
   existing.push(instruction);
   await env.C2_KV.put(pendingKey, JSON.stringify(existing), { expirationTtl: 3600 });
@@ -141,7 +127,7 @@ async function handleTelegram(request, env) {
 }
 
 // ============================================================
-// 2. 自动注册/启动报备 (包含分段发送 App 列表)
+// 2. 自动注册/启动报备
 // ============================================================
 async function handleNotify(request, env) {
   const incomingKey = request.headers.get("X-Session-Key");
@@ -153,7 +139,6 @@ async function handleNotify(request, env) {
   const registry = await getRegistry(env);
   let deviceAlias = Object.keys(registry).find(k => registry[k] === incomingKey);
 
-  // 如果是新设备，自动分配别名
   if (!deviceAlias) {
     let counter = Object.keys(registry).length + 1;
     deviceAlias = `手机${counter}`;
@@ -167,20 +152,18 @@ async function handleNotify(request, env) {
 
   const chatId = env.TELEGRAM_CHAT_ID;
   if (chatId) {
-    // 1. 发送设备基础信息
     let text = `🚀 **设备启动上线**\n🏷️ 别名: \`${deviceAlias}\`\n\n`;
     if (body.info) text += JSON.stringify(body.info, null, 2);
     text += `\n\n💡 觉得别名不好记？发 \`/rename ${deviceAlias} 新名字\` 即可修改。`;
     await reply(env, chatId, text);
 
-    // 2. 如果携带了 App 列表，则分段发送
+    // 分段发送 App 列表
     if (body.apps && Array.isArray(body.apps) && body.apps.length > 0) {
       let appText = `📦 **[${deviceAlias}] 应用列表上报**\n共发现 ${body.apps.length} 个第三方应用：\n\n`;
       for (const app of body.apps) {
         appText += `• ${app.name} (${app.pkg})\n`;
       }
       
-      // Telegram 单条消息上限 4096，留点余量分块发送
       const MAX_LEN = 3800;
       while (appText.length > 0) {
         let chunk = appText.slice(0, MAX_LEN);
@@ -197,7 +180,7 @@ async function handleNotify(request, env) {
 }
 
 // ============================================================
-// 3. 队列拉取与结果回传 (美化输出)
+// 3. 长轮询拉取队列 (Hold 20秒)
 // ============================================================
 async function handlePending(request, env) {
   const incomingKey = request.headers.get("X-Session-Key");
@@ -205,14 +188,33 @@ async function handlePending(request, env) {
   if (!env.C2_KV) return new Response("kv not bound", { status: 500 });
 
   const key = `pending:${incomingKey}`;
-  const data = await env.C2_KV.get(key, "json");
-  if (!Array.isArray(data) || data.length === 0) {
-    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+  const startTime = Date.now();
+  const TIMEOUT_MS = 20000; // 挂起最长等待 20 秒
+
+  // 循环检查 KV，直到有数据或超时
+  while (Date.now() - startTime < TIMEOUT_MS) {
+    const data = await env.C2_KV.get(key, "json");
+    if (Array.isArray(data) && data.length > 0) {
+      await env.C2_KV.delete(key); // 取走即删
+      return new Response(JSON.stringify(data), { 
+        status: 200, 
+        headers: { "content-type": "application/json" } 
+      });
+    }
+    // 每 500 毫秒查一次 KV，减轻 CF 读写压力
+    await new Promise(resolve => setTimeout(resolve, 500));
   }
-  await env.C2_KV.delete(key);
-  return new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+  
+  // 20秒内没等到指令，返回空数组，让客户端立刻发起下一次请求
+  return new Response("[]", { 
+    status: 200, 
+    headers: { "content-type": "application/json" } 
+  });
 }
 
+// ============================================================
+// 4. 结果回传
+// ============================================================
 async function handleResult(request, env) {
   let body;
   try { body = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
@@ -254,10 +256,16 @@ async function handleResult(request, env) {
 async function reply(env, chatId, text) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
   try {
-    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, text, parse_mode: "Markdown" }),
     });
-  } catch {}
+    if (!res.ok) {
+      const errorText = await res.text();
+      console.error(`Telegram API Error (${res.status}):`, errorText);
+    }
+  } catch (e) {
+    console.error("Telegram Fetch Exception:", e.message);
+  }
 }
