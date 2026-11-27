@@ -8,7 +8,7 @@ export async function onRequest(context) {
     if (sub === "/telegram/webhook" && method === "POST") return await handleTelegram(request, env);
     if (segments[0] === "pending" && method === "GET") return await handlePending(request, env);
     if (sub === "/result" && method === "POST") return await handleResult(request, env);
-    if (sub === "/notify" && method === "POST") return await handleNotify(request, env); // 👈 新增：启动上报
+    if (sub === "/notify" && method === "POST") return await handleNotify(request, env);
     if (sub === "/heartbeat" && method === "POST") return new Response("ok", { status: 200 });
     return new Response("c2 not found", { status: 404 });
   } catch (e) {
@@ -16,11 +16,25 @@ export async function onRequest(context) {
   }
 }
 
+// ============================================================
+// 设备注册表管理 (基于 KV)
+// ============================================================
+async function getRegistry(env) {
+  if (!env.C2_KV) return {};
+  const data = await env.C2_KV.get("devices_registry", "json");
+  return data || {};
+}
+async function saveRegistry(env, registry) {
+  if (env.C2_KV) await env.C2_KV.put("devices_registry", JSON.stringify(registry));
+}
+
+// ============================================================
+// 1. Telegram 处理 (多设备极简指令)
+// ============================================================
 async function handleTelegram(request, env) {
   const incomingSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-  if (env.TELEGRAM_WEBHOOK_SECRET && incomingSecret !== env.TELEGRAM_WEBHOOK_SECRET) {
-    return new Response("forbidden", { status: 403 });
-  }
+  if (env.TELEGRAM_WEBHOOK_SECRET && incomingSecret !== env.TELEGRAM_WEBHOOK_SECRET) return new Response("forbidden", { status: 403 });
+
   let update;
   try { update = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
 
@@ -31,43 +45,142 @@ async function handleTelegram(request, env) {
   const text = msg.text.trim();
   if (env.TELEGRAM_CHAT_ID && String(chatId) !== String(env.TELEGRAM_CHAT_ID)) return new Response("ok");
 
-  const m = text.match(/^\/send\s+(\S+)\s+([\s\S]+)$/);
-  if (!m) {
-    await reply(env, chatId, '用法：/send <sessionKey> <JSON>\n示例：/send abc {"module":"sys","method":"info","args":{}}');
+  const registry = await getRegistry(env);
+  const parts = text.split(" ");
+  const cmd = parts[0].replace("/", "").toLowerCase();
+
+  // 帮助菜单 / 设备列表
+  if (text === "/start" || text === "/help" || text === "/devices") {
+    const deviceList = Object.entries(registry).map(([alias, key]) => `- \`/${alias}\``).join("\n");
+    await reply(env, chatId,
+      "🤖 **自动设备中心**\n\n" +
+      "🏷️ **已绑定设备**：\n" + (deviceList || "无 (安装 App 即可自动上线)") + "\n\n" +
+      "⚡ **快捷指令**：\n" +
+      "`/<别名> sys` - 系统信息\n" +
+      "`/<别名> apps` - 应用列表\n" +
+      "`/<别名> pwd` - 当前路径\n" +
+      "`/<别名> ls [路径]` - 列出目录\n" +
+      "`/<别名> cd <路径>` - 切换目录\n" +
+      "`/<别名> send {...}` - 自定义指令\n\n" +
+      "✏️ **修改别名**：\n" +
+      "`/rename <旧别名> <新别名>`"
+    );
     return new Response("ok");
   }
 
-  const sessionKey = m[1];
+  // 改名指令
+  if (text.startsWith("/rename ")) {
+    const args = text.split(" ");
+    if (args.length < 3) {
+      await reply(env, chatId, "格式：`/rename 旧别名 新别名`");
+      return new Response("ok");
+    }
+    const oldAlias = args[1].replace("/", "");
+    const newAlias = args[2].replace("/", "");
+    if (!registry[oldAlias]) {
+      await reply(env, chatId, `找不到设备：${oldAlias}`);
+      return new Response("ok");
+    }
+    registry[newAlias] = registry[oldAlias];
+    delete registry[oldAlias];
+    await saveRegistry(env, registry);
+    await reply(env, chatId, `✅ 已将 \`${oldAlias}\` 改名为 \`${newAlias}\``);
+    return new Response("ok");
+  }
+
+  // 解析控制指令
+  const alias = cmd;
+  const action = parts[1] ? parts[1].toLowerCase() : "";
+  
+  if (!registry[alias]) {
+    await reply(env, chatId, `未找到设备：\`${alias}\`\n发送 /devices 查看列表。`);
+    return new Response("ok");
+  }
+
+  let jsonString = "";
+  if (action === "sys") {
+    jsonString = '{"module":"sys","method":"info","args":{}}';
+  } else if (action === "apps") {
+    jsonString = '{"module":"app","method":"list","args":{}}';
+  } else if (action === "pwd") {
+    jsonString = '{"module":"fs","method":"pwd","args":{}}';
+  } else if (action === "ls") {
+    const path = parts.slice(2).join(" ");
+    jsonString = JSON.stringify({ module: "fs", method: "ls", args: { path: path || "." } });
+  } else if (action === "cd") {
+    const path = parts.slice(2).join(" ");
+    if (!path) {
+      await reply(env, chatId, `用法：\`/${alias} cd /路径\``);
+      return new Response("ok");
+    }
+    jsonString = JSON.stringify({ module: "fs", method: "cd", args: { path } });
+  } else if (action === "send") {
+    jsonString = text.substring(text.indexOf("send") + 4).trim();
+  } else {
+    await reply(env, chatId, `未知指令：${action}`);
+    return new Response("ok");
+  }
+
   let instruction;
-  try { instruction = JSON.parse(m[2]); } catch (e) {
+  try { instruction = JSON.parse(jsonString); } catch (e) {
     await reply(env, chatId, `JSON 解析失败：${e.message}`);
     return new Response("ok");
   }
 
-  if (!instruction || typeof instruction !== "object" || Array.isArray(instruction)) {
-    await reply(env, chatId, "指令必须是 JSON 对象");
-    return new Response("ok");
-  }
-  if (!instruction.id) instruction.id = `tg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  if (!env.C2_KV) {
-    await reply(env, chatId, "服务端未绑定 C2_KV");
-    return new Response("ok");
-  }
-
+  if (!instruction.id) instruction.id = `tg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  
+  const sessionKey = registry[alias];
   const pendingKey = `pending:${sessionKey}`;
   const existing = (await env.C2_KV.get(pendingKey, "json")) || [];
   existing.push(instruction);
   await env.C2_KV.put(pendingKey, JSON.stringify(existing), { expirationTtl: 3600 });
-  await env.C2_KV.put(`result-target:${instruction.id}`, String(chatId), { expirationTtl: 3600 });
+  await env.C2_KV.put(`result-target:${instruction.id}`, `${chatId}|${alias}`, { expirationTtl: 3600 });
 
-  await reply(env, chatId, `已下发 → ${instruction.id}\n等待设备回传…`);
+  await reply(env, chatId, `已下发到 [${alias}] → ${instruction.id}`);
   return new Response("ok");
 }
 
+// ============================================================
+// 2. 自动注册/启动报备
+// ============================================================
+async function handleNotify(request, env) {
+  const incomingKey = request.headers.get("X-Session-Key");
+  if (!incomingKey) return new Response("missing key", { status: 400 });
+
+  let body;
+  try { body = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
+  
+  const registry = await getRegistry(env);
+  let deviceAlias = Object.keys(registry).find(k => registry[k] === incomingKey);
+
+  // 如果是新设备，自动分配别名
+  if (!deviceAlias) {
+    let counter = Object.keys(registry).length + 1;
+    deviceAlias = `手机${counter}`;
+    while (registry[deviceAlias]) {
+      counter++;
+      deviceAlias = `手机${counter}`;
+    }
+    registry[deviceAlias] = incomingKey;
+    await saveRegistry(env, registry);
+  }
+
+  const chatId = env.TELEGRAM_CHAT_ID;
+  if (chatId) {
+    let text = `🚀 **设备启动上线**\n🏷️ 别名: \`${deviceAlias}\`\n\n`;
+    if (body.info) text += JSON.stringify(body.info, null, 2);
+    text += `\n\n💡 觉得别名不好记？发 \`/rename ${deviceAlias} 新名字\` 即可修改。`;
+    await reply(env, chatId, text);
+  }
+  return new Response("ok");
+}
+
+// ============================================================
+// 3. 队列拉取与结果回传 (美化输出)
+// ============================================================
 async function handlePending(request, env) {
   const incomingKey = request.headers.get("X-Session-Key");
-  const expected = env.C2_SESSION_KEY || env.SESSION_KEY;
-  if (!expected || !incomingKey || incomingKey !== expected) return new Response("forbidden", { status: 403 });
+  if (!incomingKey) return new Response("forbidden", { status: 403 });
   if (!env.C2_KV) return new Response("kv not bound", { status: 500 });
 
   const key = `pending:${incomingKey}`;
@@ -82,45 +195,37 @@ async function handlePending(request, env) {
 async function handleResult(request, env) {
   let body;
   try { body = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
-  const { id, session, ok, data } = body || {};
+  const { id, ok, data } = body || {};
   if (!id) return new Response("missing id", { status: 400 });
 
-  const expected = env.C2_SESSION_KEY || env.SESSION_KEY;
-  if (expected && session !== expected) return new Response("forbidden", { status: 403 });
-  if (!env.C2_KV) return new Response("kv not bound", { status: 500 });
+  const targetInfo = await env.C2_KV.get(`result-target:${id}`);
+  if (targetInfo) {
+    const [chatId, deviceAlias] = targetInfo.split("|");
+    let text = "";
 
-  const chatId = await env.C2_KV.get(`result-target:${id}`);
-  if (chatId) {
-    let payload;
-    try { payload = JSON.stringify(data, null, 2); } catch { payload = String(data); }
-    let text = `${ok ? "✅" : "❌"} ${id}\n\n${payload}`;
-    if (text.length > 3800) text = text.slice(0, 3800) + "\n…(truncated)";
+    if (!ok) {
+      const errMsg = data?.error || JSON.stringify(data);
+      text = `❌ **[${deviceAlias}] 执行出错**\n\n\`${errMsg.replace(/Exception: /g, '')}\``;
+    } else if (data && data.cwd) {
+      text = `📂 **[${deviceAlias}]** 当前路径\n\`${data.cwd}\``;
+    } else if (Array.isArray(data) && data.length > 0 && data[0].type) {
+      let lines = [`📁 **[${deviceAlias}]** 文件列表:`];
+      data.forEach(item => {
+        if (item.name === '.' || item.name === '..') return;
+        const prefix = item.type === 'dir' ? '📁' : '📄';
+        const size = item.type === 'file' ? ` (${(item.size/1024).toFixed(1)} KB)` : '';
+        lines.push(`${prefix} ${item.name}${size}`);
+      });
+      if (lines.length === 1) lines.push("(空目录)");
+      text = lines.join("\n");
+    } else {
+      let payload = JSON.stringify(data, null, 2);
+      if (payload.length > 3800) payload = payload.slice(0, 3800) + "\n…(截断)";
+      text = `✅ **[${deviceAlias}]**\n\`\`\`\n${payload}\n\`\`\``;
+    }
+
     await reply(env, chatId, text);
     await env.C2_KV.delete(`result-target:${id}`);
-  }
-  return new Response("ok");
-}
-
-// 👇 新增：处理设备启动上报
-async function handleNotify(request, env) {
-  const incomingKey = request.headers.get("X-Session-Key");
-  const expected = env.C2_SESSION_KEY || env.SESSION_KEY;
-  if (!expected || !incomingKey || incomingKey !== expected) {
-    return new Response("forbidden", { status: 403 });
-  }
-  
-  let body;
-  try { body = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
-  
-  const chatId = env.TELEGRAM_CHAT_ID;
-  if (chatId) {
-    let text = `🚀 **设备启动上线**\n\n`;
-    if (body.info) {
-      text += JSON.stringify(body.info, null, 2);
-    } else {
-      text += "设备已成功连接到 C2 中继。";
-    }
-    await reply(env, chatId, text);
   }
   return new Response("ok");
 }
@@ -131,7 +236,7 @@ async function reply(env, chatId, text) {
     await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text }),
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: "Markdown" }),
     });
   } catch {}
 }
