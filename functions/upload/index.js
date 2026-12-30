@@ -29,7 +29,7 @@ export async function onRequest(context) {  // Contents of context object
     context.securityConfig = securityConfig;
     context.uploadConfig = uploadConfig;
 
-    // 鉴权
+    // 鉴
     const requiredPermission = 'upload';
     if (!await userAuthCheck(env, url, request, requiredPermission)) {
         return UnauthorizedResponse('Unauthorized');
